@@ -112,7 +112,6 @@ def main() -> int:
         default=DEFAULT_LOGS_DIR,
         help=f"Directory for log files (default: {DEFAULT_LOGS_DIR})",
     )
-
     args = parser.parse_args()
 
     setup_logging(args.verbose, args.logs_dir)

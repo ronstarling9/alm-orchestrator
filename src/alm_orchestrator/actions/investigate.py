@@ -37,6 +37,12 @@ class InvestigateAction(BaseAction):
         if not self.validate_issue_type(issue, jira_client):
             return f"Rejected {issue_key}: invalid issue type"
 
+        # Validate inputs before invoking Claude
+        if not self.validate_inputs(
+            issue_key, jira_client, summary=summary, description=description
+        ):
+            return f"Input blocked for {issue_key}: secrets detected"
+
         # Clone the repo
         work_dir = github_client.clone_repo()
 
@@ -52,20 +58,31 @@ class InvestigateAction(BaseAction):
                     "issue_description": description,
                 },
                 action="investigate",
+                issue_key=issue_key
             )
 
-            # Post findings as Jira comment
+            # Format response with cost footer
             header = "INVESTIGATION RESULTS"
-            comment = (
+            response = (
                 f"{header}\n{'=' * len(header)}\n\n{result.content}"
                 f"\n\n---\n_Cost: ${result.cost_usd:.4f}_"
             )
-            jira_client.add_comment(issue_key, comment)
 
-            # Remove the label to mark as processed
+            # Validate and post (or block if suspicious)
+            posted = self._validate_and_post(
+                issue_key=issue_key,
+                response=response,
+                action_type="investigate",
+                jira_client=jira_client
+            )
+
+            # Always remove the label to mark as processed (even if blocked)
             jira_client.remove_label(issue_key, self.label)
 
-            return f"Investigation complete for {issue_key}"
+            if posted:
+                return f"Investigation complete for {issue_key}"
+            else:
+                return f"Investigation response blocked for {issue_key}"
 
         finally:
             # Always cleanup

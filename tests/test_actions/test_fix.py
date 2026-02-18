@@ -4,15 +4,16 @@ import pytest
 from unittest.mock import MagicMock
 from alm_orchestrator.actions.fix import FixAction
 from alm_orchestrator.claude_executor import ClaudeResult
+from alm_orchestrator.output_validator import ValidationResult
 
 
 class TestFixAction:
     def test_label_property(self):
-        action = FixAction(prompts_dir="/tmp/prompts")
+        action = FixAction(prompts_dir="/tmp/prompts", validator=MagicMock())
         assert action.label == "ai-fix"
 
     def test_allowed_issue_types(self):
-        action = FixAction(prompts_dir="/tmp/prompts")
+        action = FixAction(prompts_dir="/tmp/prompts", validator=MagicMock())
         assert action.allowed_issue_types == ["Bug"]
 
     def test_execute_rejects_invalid_issue_type(self):
@@ -25,7 +26,7 @@ class TestFixAction:
         mock_github = MagicMock()
         mock_claude = MagicMock()
 
-        action = FixAction(prompts_dir="/tmp/prompts")
+        action = FixAction(prompts_dir="/tmp/prompts", validator=MagicMock())
         result = action.execute(mock_issue, mock_jira, mock_github, mock_claude)
 
         # Should not clone repo or invoke Claude
@@ -67,7 +68,7 @@ class TestFixAction:
         mock_claude = MagicMock()
         mock_claude.execute_with_template.return_value = mock_result
 
-        action = FixAction(prompts_dir="/tmp/prompts")
+        action = FixAction(prompts_dir="/tmp/prompts", validator=MagicMock())
         result = action.execute(mock_issue, mock_jira, mock_github, mock_claude)
 
         # Verify Claude was invoked with correct action
@@ -114,7 +115,7 @@ class TestFixAction:
         mock_claude = MagicMock()
         mock_claude.execute_with_template.side_effect = Exception("Claude failed")
 
-        action = FixAction(prompts_dir="/tmp/prompts")
+        action = FixAction(prompts_dir="/tmp/prompts", validator=MagicMock())
 
         with pytest.raises(Exception, match="Claude failed"):
             action.execute(mock_issue, mock_jira, mock_github, mock_claude)
@@ -154,7 +155,7 @@ class TestFixAction:
         mock_claude = MagicMock()
         mock_claude.execute_with_template.return_value = mock_result
 
-        action = FixAction(prompts_dir="/tmp/prompts")
+        action = FixAction(prompts_dir="/tmp/prompts", validator=MagicMock())
         result = action.execute(mock_issue, mock_jira, mock_github, mock_claude)
 
         # Verify both contexts were passed
@@ -199,7 +200,7 @@ class TestFixAction:
         mock_claude = MagicMock()
         mock_claude.execute_with_template.return_value = mock_result
 
-        action = FixAction(prompts_dir="/tmp/prompts")
+        action = FixAction(prompts_dir="/tmp/prompts", validator=MagicMock())
         result = action.execute(mock_issue, mock_jira, mock_github, mock_claude)
 
         # Verify investigation context was passed
@@ -248,7 +249,7 @@ class TestFixAction:
         mock_claude = MagicMock()
         mock_claude.execute_with_template.return_value = mock_result
 
-        action = FixAction(prompts_dir="/tmp/prompts")
+        action = FixAction(prompts_dir="/tmp/prompts", validator=MagicMock())
         result = action.execute(mock_issue, mock_jira, mock_github, mock_claude)
 
         # Verify recommendation context was passed
@@ -295,7 +296,7 @@ class TestFixAction:
         mock_claude = MagicMock()
         mock_claude.execute_with_template.return_value = mock_result
 
-        action = FixAction(prompts_dir="/tmp/prompts")
+        action = FixAction(prompts_dir="/tmp/prompts", validator=MagicMock())
         result = action.execute(mock_issue, mock_jira, mock_github, mock_claude)
 
         # Verify empty prior analysis section was passed
@@ -312,3 +313,139 @@ class TestFixAction:
             "No recommendation comment found" in record.message
             for record in caplog.records
         )
+
+    def test_pr_blocked_when_response_contains_secret(self, mocker):
+        """PR is not created when validator detects secrets in PR content."""
+        mock_issue = MagicMock()
+        mock_issue.key = "TEST-123"
+        mock_issue.fields.summary = "Fix the bug"
+        mock_issue.fields.description = "Description here"
+        mock_issue.fields.issuetype.name = "Bug"
+
+        mock_jira = MagicMock()
+        mock_jira.get_investigation_comment.return_value = None
+        mock_jira.get_recommendation_comment.return_value = None
+
+        mock_github = MagicMock()
+        mock_github.clone_repo.return_value = "/tmp/work-dir"
+
+        # Claude returns response containing a secret
+        mock_result = ClaudeResult(
+            content="Fixed the bug. Found AKIAIOSFODNN7EXAMPLE in config.",
+            cost_usd=0.05,
+            duration_ms=5000,
+            session_id="test-session"
+        )
+        mock_claude = MagicMock()
+        mock_claude.execute_with_template.return_value = mock_result
+
+        # Input validation passes, PR content validation fails
+        mock_validator = MagicMock()
+
+        def validate_side_effect(text, action_type):
+            if action_type.startswith("input_"):
+                return ValidationResult(is_valid=True, failure_reason="")
+            return ValidationResult(is_valid=False, failure_reason="credential_detected")
+
+        mock_validator.validate.side_effect = validate_side_effect
+
+        action = FixAction(prompts_dir="/tmp/prompts", validator=mock_validator)
+        result = action.execute(mock_issue, mock_jira, mock_github, mock_claude)
+
+        # PR must NOT be created
+        mock_github.create_pull_request.assert_not_called()
+
+        # Branch should still be pushed
+        mock_github.commit_and_push.assert_called_once()
+
+        # Failure comment posted to Jira
+        mock_jira.add_comment.assert_called_once()
+        comment = mock_jira.add_comment.call_args[0][1]
+        assert "ACTION FAILED" in comment
+        assert "security checks" in comment
+
+        # Label removed
+        mock_jira.remove_label.assert_called_once_with("TEST-123", "ai-fix")
+
+        # Return value indicates blocking
+        assert "blocked" in result.lower()
+
+        # Cleanup still happens
+        mock_github.cleanup.assert_called_once_with("/tmp/work-dir")
+
+    def test_pr_created_when_validation_passes(self, mocker):
+        """PR is created normally when validator approves content."""
+        mock_issue = MagicMock()
+        mock_issue.key = "TEST-123"
+        mock_issue.fields.summary = "Fix the bug"
+        mock_issue.fields.description = "Description here"
+        mock_issue.fields.issuetype.name = "Bug"
+
+        mock_jira = MagicMock()
+        mock_jira.get_investigation_comment.return_value = None
+        mock_jira.get_recommendation_comment.return_value = None
+
+        mock_pr = MagicMock()
+        mock_pr.html_url = "https://github.com/org/repo/pull/42"
+
+        mock_github = MagicMock()
+        mock_github.clone_repo.return_value = "/tmp/work-dir"
+        mock_github.create_pull_request.return_value = mock_pr
+
+        mock_result = ClaudeResult(
+            content="Fixed the null pointer dereference",
+            cost_usd=0.05,
+            duration_ms=5000,
+            session_id="test-session"
+        )
+        mock_claude = MagicMock()
+        mock_claude.execute_with_template.return_value = mock_result
+
+        # Validator approves everything
+        mock_validator = MagicMock()
+        mock_validator.validate.return_value = ValidationResult(
+            is_valid=True, failure_reason=""
+        )
+
+        action = FixAction(prompts_dir="/tmp/prompts", validator=mock_validator)
+        result = action.execute(mock_issue, mock_jira, mock_github, mock_claude)
+
+        # PR should be created
+        mock_github.create_pull_request.assert_called_once()
+
+        # Result should indicate success
+        assert "pull/42" in result
+
+    def test_input_validation_blocks_before_claude(self, mocker):
+        """Secret in Jira description blocks execution before Claude runs."""
+        mock_issue = MagicMock()
+        mock_issue.key = "TEST-123"
+        mock_issue.fields.summary = "Fix the bug"
+        mock_issue.fields.description = "Expected: AKIAIOSFODNN7EXAMPLE"
+        mock_issue.fields.issuetype.name = "Bug"
+
+        mock_jira = MagicMock()
+        mock_github = MagicMock()
+        mock_claude = MagicMock()
+
+        # Use real validator so it actually detects the AWS key
+        from alm_orchestrator.output_validator import OutputValidator
+        action = FixAction(prompts_dir="/tmp/prompts", validator=OutputValidator())
+        result = action.execute(mock_issue, mock_jira, mock_github, mock_claude)
+
+        # Claude should NOT be called
+        mock_claude.execute_with_template.assert_not_called()
+
+        # Repo should NOT be cloned
+        mock_github.clone_repo.assert_not_called()
+
+        # Failure comment posted
+        mock_jira.add_comment.assert_called_once()
+        comment = mock_jira.add_comment.call_args[0][1]
+        assert "ACTION FAILED" in comment
+
+        # Label removed
+        mock_jira.remove_label.assert_called_once_with("TEST-123", "ai-fix")
+
+        # Return value indicates blocking
+        assert "blocked" in result.lower() or "secrets" in result.lower()

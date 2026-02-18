@@ -1,18 +1,19 @@
 """Tests for investigate action handler."""
 
 import pytest
-from unittest.mock import MagicMock, mock_open, patch
+from unittest.mock import MagicMock, mock_open, patch, ANY
 from alm_orchestrator.actions.investigate import InvestigateAction
 from alm_orchestrator.claude_executor import ClaudeResult
+from alm_orchestrator.output_validator import OutputValidator, ValidationResult
 
 
 class TestInvestigateAction:
     def test_label_property(self):
-        action = InvestigateAction(prompts_dir="/tmp/prompts")
+        action = InvestigateAction(prompts_dir="/tmp/prompts", validator=MagicMock())
         assert action.label == "ai-investigate"
 
     def test_allowed_issue_types(self):
-        action = InvestigateAction(prompts_dir="/tmp/prompts")
+        action = InvestigateAction(prompts_dir="/tmp/prompts", validator=MagicMock())
         assert action.allowed_issue_types == ["Bug"]
 
     def test_execute_rejects_invalid_issue_type(self):
@@ -25,7 +26,7 @@ class TestInvestigateAction:
         mock_github = MagicMock()
         mock_claude = MagicMock()
 
-        action = InvestigateAction(prompts_dir="/tmp/prompts")
+        action = InvestigateAction(prompts_dir="/tmp/prompts", validator=MagicMock())
         result = action.execute(mock_issue, mock_jira, mock_github, mock_claude)
 
         # Should not clone repo or invoke Claude
@@ -62,7 +63,7 @@ class TestInvestigateAction:
         mock_claude = MagicMock()
         mock_claude.execute_with_template.return_value = mock_result
 
-        action = InvestigateAction(prompts_dir="/tmp/prompts")
+        action = InvestigateAction(prompts_dir="/tmp/prompts", validator=MagicMock())
         result = action.execute(mock_issue, mock_jira, mock_github, mock_claude)
 
         # Verify clone happened
@@ -106,10 +107,123 @@ class TestInvestigateAction:
         mock_claude = MagicMock()
         mock_claude.execute_with_template.side_effect = Exception("Claude failed")
 
-        action = InvestigateAction(prompts_dir="/tmp/prompts")
+        action = InvestigateAction(prompts_dir="/tmp/prompts", validator=MagicMock())
 
         with pytest.raises(Exception, match="Claude failed"):
             action.execute(mock_issue, mock_jira, mock_github, mock_claude)
 
         # Cleanup should still happen
         mock_github.cleanup.assert_called_once_with("/tmp/work-dir")
+
+
+class TestInvestigateWithValidator:
+    def test_uses_validator_when_available(self):
+        """InvestigateAction uses _validate_and_post when validator present."""
+        mock_jira = MagicMock()
+        mock_github = MagicMock()
+        mock_executor = MagicMock()
+        mock_validator = MagicMock()
+
+        mock_issue = MagicMock()
+        mock_issue.key = "BUG-123"
+        mock_issue.fields.summary = "Test bug"
+        mock_issue.fields.description = "Description"
+        mock_issue.fields.issuetype.name = "Bug"
+
+        mock_github.clone_repo.return_value = "/tmp/test"
+
+        mock_result = MagicMock()
+        mock_result.content = "Investigation results"
+        mock_result.cost_usd = 0.05
+        mock_executor.execute_with_template.return_value = mock_result
+
+        # All validation passes (input + output)
+        mock_validator.validate.return_value = ValidationResult(
+            is_valid=True,
+            failure_reason=""
+        )
+
+        action = InvestigateAction(prompts_dir="/tmp/prompts", validator=mock_validator)
+        result = action.execute(mock_issue, mock_jira, mock_github, mock_executor)
+
+        # Verify validator was used (input validation + output validation)
+        assert mock_validator.validate.call_count >= 1
+
+        # Verify output validation was called with the response
+        output_calls = [
+            c for c in mock_validator.validate.call_args_list
+            if c[0][1] == "investigate"
+        ]
+        assert len(output_calls) == 1
+
+        # Verify comment was posted (validation passed)
+        assert mock_jira.add_comment.call_count == 1
+
+    def test_blocks_response_when_validation_fails(self):
+        """InvestigateAction blocks response when output validator rejects it."""
+        mock_jira = MagicMock()
+        mock_github = MagicMock()
+        mock_executor = MagicMock()
+        mock_validator = MagicMock()
+
+        mock_issue = MagicMock()
+        mock_issue.key = "BUG-456"
+        mock_issue.fields.summary = "Test bug"
+        mock_issue.fields.description = "Description"
+        mock_issue.fields.issuetype.name = "Bug"
+
+        mock_github.clone_repo.return_value = "/tmp/test"
+
+        mock_result = MagicMock()
+        mock_result.content = "Found key: AKIAIOSFODNN7EXAMPLE"
+        mock_result.cost_usd = 0.05
+        mock_executor.execute_with_template.return_value = mock_result
+
+        # Input validation passes, output validation fails
+        def validate_side_effect(text, action_type):
+            if action_type.startswith("input_"):
+                return ValidationResult(is_valid=True, failure_reason="")
+            return ValidationResult(is_valid=False, failure_reason="credential_detected")
+
+        mock_validator.validate.side_effect = validate_side_effect
+
+        action = InvestigateAction(prompts_dir="/tmp/prompts", validator=mock_validator)
+        result = action.execute(mock_issue, mock_jira, mock_github, mock_executor)
+
+        # Verify blocked comment was posted (not the actual response)
+        assert mock_jira.add_comment.call_count == 1
+        call_args = mock_jira.add_comment.call_args[0]
+        assert "AI RESPONSE BLOCKED" in call_args[1]
+        assert "AKIAIOSFODNN7EXAMPLE" not in call_args[1]
+
+    def test_input_validation_blocks_before_claude(self):
+        """Secret in Jira description blocks execution before Claude runs."""
+        mock_issue = MagicMock()
+        mock_issue.key = "BUG-789"
+        mock_issue.fields.summary = "Auth bug"
+        mock_issue.fields.description = "Expected token: AKIAIOSFODNN7EXAMPLE"
+        mock_issue.fields.issuetype.name = "Bug"
+
+        mock_jira = MagicMock()
+        mock_github = MagicMock()
+        mock_claude = MagicMock()
+
+        action = InvestigateAction(
+            prompts_dir="/tmp/prompts", validator=OutputValidator()
+        )
+        result = action.execute(mock_issue, mock_jira, mock_github, mock_claude)
+
+        # Claude should NOT be called
+        mock_claude.execute_with_template.assert_not_called()
+
+        # Repo should NOT be cloned
+        mock_github.clone_repo.assert_not_called()
+
+        # Failure comment posted
+        mock_jira.add_comment.assert_called_once()
+        comment = mock_jira.add_comment.call_args[0][1]
+        assert "ACTION FAILED" in comment
+        assert "secrets or credentials" in comment
+
+        # Label removed
+        mock_jira.remove_label.assert_called_once_with("BUG-789", "ai-investigate")

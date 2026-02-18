@@ -32,10 +32,12 @@ class ClaudeResult:
 class ClaudeExecutor:
     """Executes Claude Code CLI commands in headless mode."""
 
+    CLAUDE_LOGS_DIR = "claude-logs"
+
     def __init__(
         self,
         prompts_dir: str,
-        timeout_seconds: Optional[int] = None
+        timeout_seconds: Optional[int] = None,
     ):
         """Initialize the executor.
 
@@ -46,6 +48,7 @@ class ClaudeExecutor:
         """
         self._prompts_dir = Path(prompts_dir)
         self._timeout = timeout_seconds or DEFAULT_CLAUDE_TIMEOUT_SECONDS
+        self._logs_dir = Path(self.CLAUDE_LOGS_DIR)
 
     def _install_sandbox_settings(self, work_dir: str, action: str) -> None:
         """Install sandbox settings for an action to the working directory.
@@ -74,7 +77,8 @@ class ClaudeExecutor:
         self,
         work_dir: str,
         prompt: str,
-        action: str
+        action: str,
+        issue_key: Optional[str] = None
     ) -> ClaudeResult:
         """Execute Claude Code with the given prompt in headless mode.
 
@@ -82,6 +86,7 @@ class ClaudeExecutor:
             work_dir: Working directory (the cloned repo).
             prompt: The prompt to send to Claude Code.
             action: Action name (e.g., "investigate", "fix", "implement").
+            issue_key: Optional Jira issue key for logging.
 
         Returns:
             ClaudeResult with content and metadata.
@@ -120,6 +125,18 @@ class ClaudeExecutor:
             elapsed = time.monotonic() - start_time
             logger.info(f"Claude Code CLI completed in {elapsed:.1f}s")
 
+        # Always log execution details for audit trail
+        if issue_key:
+            self._log_execution_details(
+                issue_key=issue_key,
+                action=action,
+                prompt=prompt,
+                stdout=result.stdout,
+                stderr=result.stderr,
+                returncode=result.returncode,
+                elapsed=elapsed
+            )
+
         if result.returncode != 0:
             error_msg = result.stderr or result.stdout or "Unknown error"
             raise ClaudeExecutorError(f"Claude Code failed: {error_msg}")
@@ -138,9 +155,13 @@ class ClaudeExecutor:
                     f"Details: {denials}"
                 )
 
+            # Extract cost from metadata if available, fallback to top-level
+            metadata = data.get("metadata", {})
+            cost_usd = metadata.get("cost_usd") or data.get("cost_usd", 0.0)
+
             return ClaudeResult(
                 content=data.get("result", ""),
-                cost_usd=data.get("cost_usd", 0.0),
+                cost_usd=cost_usd,
                 duration_ms=data.get("duration_ms", 0),
                 session_id=data.get("session_id", ""),
                 permission_denials=denials,
@@ -174,7 +195,8 @@ class ClaudeExecutor:
         work_dir: str,
         template_path: str,
         context: dict,
-        action: str
+        action: str,
+        issue_key: Optional[str] = None
     ) -> ClaudeResult:
         """Execute Claude Code with a prompt template.
 
@@ -183,6 +205,7 @@ class ClaudeExecutor:
             template_path: Path to the prompt template file.
             context: Dictionary of variables to substitute in the template.
             action: Action name (e.g., "investigate", "fix").
+            issue_key: Optional Jira issue key for logging.
 
         Returns:
             ClaudeResult with content and metadata.
@@ -202,4 +225,82 @@ class ClaudeExecutor:
         }
 
         prompt = template.format(**safe_context)
-        return self.execute(work_dir, prompt, action)
+        return self.execute(work_dir, prompt, action, issue_key=issue_key)
+
+    def _log_execution_details(
+        self,
+        issue_key: str,
+        action: str,
+        prompt: str,
+        stdout: str,
+        stderr: str,
+        returncode: int,
+        elapsed: float
+    ) -> None:
+        """Log full execution details to a file.
+
+        Args:
+            issue_key: Jira issue key (e.g., BUG-123).
+            action: Action name (e.g., investigate, fix).
+            prompt: The prompt sent to Claude.
+            stdout: Standard output from Claude CLI.
+            stderr: Standard error from Claude CLI.
+            returncode: Process exit code.
+            elapsed: Execution time in seconds.
+        """
+        from datetime import datetime
+
+        # Create logs directory if needed
+        self._logs_dir.mkdir(parents=True, exist_ok=True)
+
+        # Generate filename with timestamp
+        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        log_file = self._logs_dir / f"{issue_key}-{action}-{timestamp}.txt"
+
+        # Try to extract Claude's response and cost from JSON
+        claude_response = None
+        extracted_cost = None
+        try:
+            data = json.loads(stdout)
+            claude_response = data.get("result", "")
+            # Extract cost from metadata or top-level
+            metadata = data.get("metadata", {})
+            extracted_cost = metadata.get("cost_usd") or data.get("cost_usd")
+        except (json.JSONDecodeError, AttributeError):
+            pass
+
+        # Write detailed log
+        with open(log_file, "w") as f:
+            f.write("=" * 80 + "\n")
+            f.write("CLAUDE CODE EXECUTION LOG\n")
+            f.write("=" * 80 + "\n\n")
+            f.write(f"Issue Key: {issue_key}\n")
+            f.write(f"Action: {action}\n")
+            f.write(f"Timestamp: {timestamp}\n")
+            f.write(f"Duration: {elapsed:.2f}s\n")
+            f.write(f"Return Code: {returncode}\n")
+            if extracted_cost is not None:
+                f.write(f"Cost: ${extracted_cost:.4f}\n")
+            f.write("\n" + "=" * 80 + "\n")
+            f.write("PROMPT\n")
+            f.write("=" * 80 + "\n")
+            f.write(prompt)
+
+            # Add Claude's response section if available
+            if claude_response:
+                f.write("\n\n" + "=" * 80 + "\n")
+                f.write("CLAUDE'S RESPONSE (extracted from JSON)\n")
+                f.write("=" * 80 + "\n")
+                f.write(claude_response)
+
+            f.write("\n\n" + "=" * 80 + "\n")
+            f.write("STDOUT (raw JSON output)\n")
+            f.write("=" * 80 + "\n")
+            f.write(stdout)
+            f.write("\n\n" + "=" * 80 + "\n")
+            f.write("STDERR\n")
+            f.write("=" * 80 + "\n")
+            f.write(stderr)
+            f.write("\n")
+
+        logger.info(f"Claude execution log written to: {log_file}")
